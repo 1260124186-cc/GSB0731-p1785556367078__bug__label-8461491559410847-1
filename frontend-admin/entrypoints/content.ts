@@ -1,105 +1,254 @@
 import { defineContentScript } from 'wxt/sandbox';
 import { storage } from 'wxt/storage';
-import { TARGET_TEXT, STORAGE_KEYS, UI_CONSTANTS } from '../utils/constants';
+import { TARGET_TEXT, STORAGE_KEYS, UI_CONSTANTS, MESSAGE_TYPES, SCAN_CONSTANTS } from '../utils/constants';
+
+interface ContentMessage {
+  type: string;
+  found?: boolean;
+  tabId?: number;
+}
+
+interface TabIdResponse {
+  tabId: number | null;
+}
 
 export default defineContentScript({
   matches: ['<all_urls>'],
   main() {
     console.log('3024 监测助手: 内容脚本已加载');
 
-    let checkInterval: NodeJS.Timeout | null = null;
-    let currentStatus = false; // 保存当前状态
+    let currentStatus = false;
+    let currentTabId: number | null = null;
+    let checkInterval: ReturnType<typeof setInterval> | null = null;
+    let isScanning = false;
+    let pendingScan = false;
+    let lastScanTime = 0;
 
-    // 监听来自 popup 的消息
-    browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
-      if (message.type === 'GET_STATUS') {
-        console.log('3024 监测助手: 收到状态查询，当前状态:', currentStatus);
-        // 检查是否有已标记的元素，确保状态准确
-        const hasMarked = document.querySelector('[data-monitor3024="true"]');
-        const actualStatus = !!hasMarked;
+    // ---- Serialized state writeback queue ----
+    let stateWriteChain: Promise<void> = Promise.resolve();
+
+    function enqueueStateWrite(task: () => Promise<void>): Promise<void> {
+      stateWriteChain = stateWriteChain.then(task).catch((e) => {
+        console.error('3024 监测助手: 状态写入队列任务失败', e);
+      });
+      return stateWriteChain;
+    }
+
+    function getTabStorageKey(): `local:${string}` | null {
+      if (currentTabId == null) return null;
+      return STORAGE_KEYS.tabStatus(currentTabId);
+    }
+
+    async function initTabId(): Promise<number | null> {
+      if (currentTabId != null) return currentTabId;
+      try {
+        const response = (await browser.runtime.sendMessage({
+          type: MESSAGE_TYPES.GET_TAB_ID,
+        })) as TabIdResponse;
+        if (response && typeof response.tabId === 'number') {
+          currentTabId = response.tabId;
+        }
+      } catch {
+        // background may not be ready
+      }
+      return currentTabId;
+    }
+
+    browser.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) => {
+      const msg = message as ContentMessage;
+
+      if (msg.type === MESSAGE_TYPES.SET_TAB_ID) {
+        if (typeof msg.tabId === 'number') {
+          currentTabId = msg.tabId;
+        }
+        sendResponse({ success: true });
+        return true;
+      }
+
+      if (msg.type === MESSAGE_TYPES.GET_STATUS) {
+        const validCount = pruneStaleHighlights();
+        const actualStatus = validCount > 0;
         if (actualStatus !== currentStatus) {
-          currentStatus = actualStatus;
           updateStatus(actualStatus);
         }
-        sendResponse({ found: currentStatus });
-      } else if (message.type === 'TRIGGER_SCAN') {
-        console.log('3024 监测助手: 收到扫描请求，立即扫描');
-        // 执行扫描并等待完成
-        scanForText();
-        // 延迟一点返回，确保状态已更新
-        setTimeout(() => {
-          // 再次检查是否有已标记的元素
-          const hasMarked = document.querySelector('[data-monitor3024="true"]');
-          const actualStatus = !!hasMarked;
-          if (actualStatus !== currentStatus) {
-            currentStatus = actualStatus;
-            updateStatus(actualStatus);
-          }
-          sendResponse({ found: currentStatus });
-        }, 100);
-        return true; // 保持消息通道开放
+        sendResponse({ found: currentStatus, tabId: currentTabId });
+        return true;
       }
+
+      if (msg.type === MESSAGE_TYPES.TRIGGER_SCAN) {
+        if (typeof msg.tabId === 'number') {
+          currentTabId = msg.tabId;
+        }
+        runScan({ force: true, sendResponse });
+        return true;
+      }
+
       return true;
     });
 
-    async function updateStatus(found: boolean) {
-      currentStatus = found; // 更新本地状态
-      try {
-        await storage.setItem(STORAGE_KEYS.FOUND_3024, found);
-        console.log('3024 监测助手: 状态已更新到存储', found);
-        // 通过 background 广播状态变化
+    function updateStatus(found: boolean) {
+      const wasChanged = currentStatus !== found;
+      currentStatus = found;
+
+      enqueueStateWrite(async () => {
+        const tabKey = getTabStorageKey();
+        if (tabKey) {
+          try {
+            await storage.setItem(tabKey, found);
+          } catch (e) {
+            console.error('3024 监测助手: 写入标签存储失败', e);
+          }
+        }
+
         try {
-          await browser.runtime.sendMessage({ type: 'STATUS_UPDATE', found });
+          await storage.setItem(STORAGE_KEYS.FOUND_3024, found);
         } catch (e) {
-          // background 可能还没准备好，忽略
+          console.error('3024 监测助手: 写入全局存储失败', e);
         }
-      } catch (e) {
-        console.error('3024 监测助手: 更新状态失败', e);
+      });
+
+      if (wasChanged) {
+        console.log('3024 监测助手: 状态变更', { found, tabId: currentTabId });
+        enqueueStateWrite(async () => {
+          try {
+            await browser.runtime.sendMessage({
+              type: MESSAGE_TYPES.STATUS_UPDATE,
+              found,
+              tabId: currentTabId,
+            });
+          } catch {
+            // background may not be ready
+          }
+        });
       }
     }
 
-    function highlightElement(element: Element) {
-      if (element instanceof HTMLElement) {
-        if (element.dataset.monitor3024 === 'true') return;
+    function highlightElement(element: HTMLElement) {
+      if (element.dataset.monitor3024 === 'true') return;
 
-        element.style.cssText += UI_CONSTANTS.HIGHLIGHT_STYLE;
-        element.dataset.monitor3024 = 'true';
+      element.style.cssText += UI_CONSTANTS.HIGHLIGHT_STYLE;
+      element.dataset.monitor3024 = 'true';
 
-        const label = document.createElement('div');
-        label.innerText = '已点击3024';
-        label.style.cssText = UI_CONSTANTS.LABEL_STYLE;
+      const label = document.createElement('div');
+      label.innerText = '已点击3024';
+      label.style.cssText = UI_CONSTANTS.LABEL_STYLE;
+      label.dataset.monitor3024Label = 'true';
 
-        const style = window.getComputedStyle(element);
-        if (style.position === 'static') {
-            element.style.position = 'relative';
-        }
-        element.appendChild(label);
+      const style = window.getComputedStyle(element);
+      if (style.position === 'static') {
+        element.style.position = 'relative';
       }
+      element.appendChild(label);
     }
 
-    // 扫描节流：避免短时间内重复扫描（初始加载与 MutationObserver 共用）
-    let lastScanTime = 0;
-    const MIN_SCAN_INTERVAL_MS = 600; // 最小扫描间隔，减少重复扫描
+    function removeHighlightFromElement(el: HTMLElement) {
+      el.style.border = '';
+      el.style.boxShadow = '';
+      el.style.zIndex = '';
+      el.style.borderRadius = '';
+      delete el.dataset.monitor3024;
+      const label = el.querySelector<HTMLElement>('[data-monitor3024-label="true"]');
+      if (label) label.remove();
+    }
 
-    function scanForText() {
+    function clearAllHighlights() {
+      const marked = document.querySelectorAll<HTMLElement>('[data-monitor3024="true"]');
+      marked.forEach((el) => removeHighlightFromElement(el));
+      const labels = document.querySelectorAll<HTMLElement>('[data-monitor3024-label="true"]');
+      labels.forEach((el) => el.remove());
+    }
+
+    function elementContainsTarget(element: HTMLElement): boolean {
+      const text = element.textContent || '';
+      return text.includes(TARGET_TEXT);
+    }
+
+    function isElementActuallyVisible(element: HTMLElement): boolean {
+      if (!element.isConnected) return false;
+      const style = window.getComputedStyle(element);
+      if (style.display === 'none' || style.visibility === 'hidden') return false;
+      const rect = element.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) return false;
+      return true;
+    }
+
+    function pruneStaleHighlights(): number {
+      const marked = document.querySelectorAll<HTMLElement>('[data-monitor3024="true"]');
+      let validCount = 0;
+
+      marked.forEach((el) => {
+        const stillValid =
+          el.isConnected &&
+          isElementActuallyVisible(el) &&
+          elementContainsTarget(el);
+
+        if (!stillValid) {
+          removeHighlightFromElement(el);
+        } else {
+          validCount++;
+        }
+      });
+
+      const orphanLabels = document.querySelectorAll<HTMLElement>(
+        '[data-monitor3024-label="true"]',
+      );
+      orphanLabels.forEach((label) => {
+        const parent = label.parentElement;
+        if (!parent || parent.dataset.monitor3024 !== 'true') {
+          label.remove();
+        }
+      });
+
+      return validCount;
+    }
+
+    interface ScanOptions {
+      force?: boolean;
+      sendResponse?: (response: unknown) => void;
+    }
+
+    function runScan(options: ScanOptions = {}) {
+      const { force = false, sendResponse } = options;
+
       if (!document.body) {
-        console.log('3024 监测助手: body不存在，跳过扫描');
+        sendResponse?.({ found: false, tabId: currentTabId });
         return;
       }
 
-      const now = Date.now();
-      if (now - lastScanTime < MIN_SCAN_INTERVAL_MS) {
-        return; // 节流：距上次扫描过近则跳过
+      if (!force) {
+        const now = Date.now();
+        if (now - lastScanTime < SCAN_CONSTANTS.MIN_SCAN_INTERVAL_MS) {
+          sendResponse?.({ found: currentStatus, tabId: currentTabId });
+          return;
+        }
       }
-      lastScanTime = now;
 
-      console.log('3024 监测助手: 开始扫描页面...', { targetText: TARGET_TEXT });
+      if (isScanning) {
+        pendingScan = true;
+        if (sendResponse) {
+          const checkPending = () => {
+            if (!isScanning) {
+              sendResponse({ found: currentStatus, tabId: currentTabId });
+            } else {
+              setTimeout(checkPending, 50);
+            }
+          };
+          setTimeout(checkPending, 50);
+        }
+        return;
+      }
 
-      let found = false;
-      let markedCount = 0;
+      isScanning = true;
+      lastScanTime = Date.now();
 
-      // 方法1: 使用 TreeWalker 查找所有包含目标文本的文本节点
       try {
+        // Step 1: Prune stale highlights — elements that no longer contain target text
+        const validMarkedCount = pruneStaleHighlights();
+
+        // Step 2: Search for new matches
+        let found = false;
+        let markedCount = 0;
+
         const walker = document.createTreeWalker(
           document.body,
           NodeFilter.SHOW_TEXT,
@@ -109,8 +258,8 @@ export default defineContentScript({
                 return NodeFilter.FILTER_ACCEPT;
               }
               return NodeFilter.FILTER_REJECT;
-            }
-          }
+            },
+          },
         );
 
         const processedElements = new Set<HTMLElement>();
@@ -119,195 +268,178 @@ export default defineContentScript({
         while ((textNode = walker.nextNode())) {
           if (textNode.parentElement) {
             const element = textNode.parentElement;
-            if (element instanceof HTMLElement && 
-                element.dataset.monitor3024 !== 'true' && 
-                !processedElements.has(element)) {
-              
-              // 检查是否是直接包含文本的节点（避免匹配到父容器）
-              const hasDirectText = Array.from(element.childNodes).some(node => 
-                node.nodeType === Node.TEXT_NODE && 
-                node.textContent && 
-                node.textContent.includes(TARGET_TEXT)
+            if (
+              element instanceof HTMLElement &&
+              element.dataset.monitor3024 !== 'true' &&
+              !processedElements.has(element)
+            ) {
+              const hasDirectText = Array.from(element.childNodes).some(
+                (node) =>
+                  node.nodeType === Node.TEXT_NODE &&
+                  node.textContent &&
+                  node.textContent.includes(TARGET_TEXT),
               );
 
-              // 检查是否是已经被标记元素的父容器
               const isParentOfMarked = element.querySelector('[data-monitor3024="true"]');
-              
-              if (hasDirectText && !isParentOfMarked) {
+
+              if (hasDirectText && !isParentOfMarked && isElementActuallyVisible(element)) {
                 highlightElement(element);
                 processedElements.add(element);
                 found = true;
                 markedCount++;
-                console.log('3024 监测助手: ✅ 标记元素', element.tagName, element.textContent?.substring(0, 50));
               }
             }
           }
         }
-      } catch (e) {
-        console.log('3024 监测助手: TreeWalker出错', e);
-      }
 
-      // 方法2: 遍历所有元素，确保不遗漏任何包含目标文本的元素
-      const allElements = document.querySelectorAll('*');
-      for (const element of allElements) {
-        if (element instanceof HTMLElement && element.dataset.monitor3024 !== 'true') {
-          const text = (element.textContent || element.innerText || '').trim();
-          if (text && text.includes(TARGET_TEXT)) {
-            // 检查是否是直接包含文本的节点
-            const hasDirectText = Array.from(element.childNodes).some(node => 
-              node.nodeType === Node.TEXT_NODE && 
-              node.textContent && 
-              node.textContent.includes(TARGET_TEXT)
-            );
+        const allElements = document.querySelectorAll('*');
+        for (const element of allElements) {
+          if (
+            element instanceof HTMLElement &&
+            element.dataset.monitor3024 !== 'true'
+          ) {
+            const text = (element.textContent || element.innerText || '').trim();
+            if (text && text.includes(TARGET_TEXT)) {
+              const hasDirectText = Array.from(element.childNodes).some(
+                (node) =>
+                  node.nodeType === Node.TEXT_NODE &&
+                  node.textContent &&
+                  node.textContent.includes(TARGET_TEXT),
+              );
 
-            // 检查是否是已经被标记元素的父容器
-            const isParentOfMarked = element.querySelector('[data-monitor3024="true"]');
-            
-            // 对于按钮、链接等交互元素，或者直接包含文本的节点，进行标记
-            const isInteractiveElement = ['BUTTON', 'A', 'INPUT', 'LABEL', 'SPAN', 'DIV', 'P', 'LI', 'TD', 'TH'].includes(element.tagName);
-            
-            if ((isInteractiveElement || hasDirectText || element.children.length === 0) && !isParentOfMarked) {
-              highlightElement(element);
-              found = true;
-              markedCount++;
-              console.log('3024 监测助手: ✅ 标记元素', element.tagName, element.textContent?.substring(0, 50));
+              const isParentOfMarked = element.querySelector('[data-monitor3024="true"]');
+
+              const isInteractiveElement = [
+                'BUTTON', 'A', 'INPUT', 'LABEL', 'SPAN', 'DIV', 'P', 'LI', 'TD', 'TH',
+              ].includes(element.tagName);
+
+              if (
+                (isInteractiveElement || hasDirectText || element.children.length === 0) &&
+                !isParentOfMarked &&
+                isElementActuallyVisible(element)
+              ) {
+                highlightElement(element);
+                found = true;
+                markedCount++;
+              }
             }
           }
         }
-      }
 
-      // 检查是否有已标记的元素（可能之前已经标记过）
-      const hasMarked = document.querySelector('[data-monitor3024="true"]');
-      const actualFound = found || !!hasMarked;
-      
-      if (actualFound) {
-        console.log(`3024 监测助手: ✅ 共找到并标记了 ${markedCount} 个元素`);
-        currentStatus = true;
-        updateStatus(true);
-        if (checkInterval) {
-          clearInterval(checkInterval);
-          checkInterval = null;
+        // Step 3: Determine final status using pruned valid marks + newly found
+        const actualFound = found || validMarkedCount > 0;
+
+        if (actualFound) {
+          if (markedCount > 0) {
+            console.log(`3024 监测助手: 本次新标记 ${markedCount} 个元素，有效标记共 ${validMarkedCount + markedCount} 个`);
+          }
+          if (checkInterval) {
+            clearInterval(checkInterval);
+            checkInterval = null;
+          }
+          if (!currentStatus) {
+            updateStatus(true);
+          }
+        } else {
+          if (currentStatus) {
+            console.log('3024 监测助手: 目标已全部消失，清理高亮并恢复监测');
+            clearAllHighlights();
+            updateStatus(false);
+          }
+          if (!checkInterval) {
+            checkInterval = setInterval(() => {
+              runScan();
+            }, SCAN_CONSTANTS.SCAN_INTERVAL_MS);
+          }
         }
-      } else {
-        console.log('3024 监测助手: ❌ 未找到目标文字');
-        currentStatus = false;
-        updateStatus(false);
-        if (!checkInterval) {
-          checkInterval = setInterval(() => {
-            console.log('3024 监测助手: 重新扫描中...');
-            scanForText();
-          }, 30000);
+
+        if (sendResponse) {
+          setTimeout(() => {
+            sendResponse({ found: currentStatus, tabId: currentTabId });
+          }, SCAN_CONSTANTS.TRIGGER_RESPONSE_DELAY_MS);
+        }
+      } catch (e) {
+        console.error('3024 监测助手: 扫描出错', e);
+        sendResponse?.({ found: currentStatus, tabId: currentTabId });
+      } finally {
+        isScanning = false;
+        if (pendingScan) {
+          pendingScan = false;
+          setTimeout(() => runScan({ force: true }), 100);
         }
       }
     }
 
-    // 统一调度：仅在需要时触发一次扫描，避免重复
-    function scheduleScan() {
-      if (document.body) {
-        scanForText();
-      }
-    }
-
-    // body 就绪时立即扫描一次
-    if (document.body) {
-      scheduleScan();
-    } else {
-      const bodyObserver = new MutationObserver(() => {
-        if (document.body) {
-          scheduleScan();
-          bodyObserver.disconnect();
-        }
-      });
-      bodyObserver.observe(document.documentElement, { childList: true, subtree: true });
-    }
-
-    // 仅在一处监听 DOMContentLoaded，避免与 load 重复扫描（节流会合并）
-    if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', scheduleScan);
-    } else {
-      scheduleScan();
-    }
-
-    // 仅在一处监听 load
-    if (document.readyState !== 'complete') {
-      window.addEventListener('load', scheduleScan);
-    } else {
-      scheduleScan();
-    }
-
-    // 单一延迟扫描，覆盖动态加载内容（替代原 200ms/500ms/1000ms 多次扫描）
-    setTimeout(scheduleScan, 800);
-
-    // 防抖函数，避免 MutationObserver 触发过于频繁
-    let scanTimeout: ReturnType<typeof setTimeout> | null = null;
+    // ---- Debounced scan: proper trailing-edge debounce, never drops ----
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
     let lastDebouncedScanTime = 0;
-    const MIN_DEBOUNCED_SCAN_INTERVAL_MS = 2000;
 
     function debouncedScan() {
       const now = Date.now();
-      if (now - lastDebouncedScanTime < MIN_DEBOUNCED_SCAN_INTERVAL_MS) {
-        return;
-      }
-      if (scanTimeout) {
-        clearTimeout(scanTimeout);
-      }
-      scanTimeout = setTimeout(() => {
-        try {
-          lastDebouncedScanTime = Date.now();
-          scanForText();
-        } catch (e) {
-          console.error('3024 监测助手: 防抖扫描出错', e);
+      const elapsed = now - lastDebouncedScanTime;
+
+      if (elapsed >= SCAN_CONSTANTS.MIN_DEBOUNCED_SCAN_INTERVAL_MS) {
+        if (debounceTimer) {
+          clearTimeout(debounceTimer);
         }
-      }, 500);
+        debounceTimer = setTimeout(() => {
+          lastDebouncedScanTime = Date.now();
+          runScan();
+        }, SCAN_CONSTANTS.DEBOUNCE_DELAY_MS);
+      } else {
+        if (debounceTimer) {
+          clearTimeout(debounceTimer);
+        }
+        const wait = SCAN_CONSTANTS.MIN_DEBOUNCED_SCAN_INTERVAL_MS - elapsed;
+        debounceTimer = setTimeout(() => {
+          lastDebouncedScanTime = Date.now();
+          runScan();
+        }, Math.max(wait, SCAN_CONSTANTS.DEBOUNCE_DELAY_MS));
+      }
     }
 
-    // MutationObserver 错误处理包装函数
-    function safeObserve(target: Node, options: MutationObserverInit) {
+    function safeObserve(target: Node, options: MutationObserverInit): boolean {
       try {
         observer.observe(target, options);
         return true;
       } catch (e) {
-        console.error('3024 监测助手: MutationObserver 观察失败', {
-          target: target.nodeName,
-          error: e,
-          options
-        });
-        // 尝试使用更宽松的选项重新观察
+        console.error('3024 监测助手: MutationObserver 观察失败', { target: target.nodeName, error: e });
         try {
-          const safeOptions: MutationObserverInit = {
-            childList: true,
-            subtree: true
-          };
-          observer.observe(target, safeOptions);
-          console.log('3024 监测助手: 使用安全选项重新观察成功');
+          observer.observe(target, { childList: true, subtree: true });
           return true;
         } catch (e2) {
-          console.error('3024 监测助手: 使用安全选项观察也失败', e2);
+          console.error('3024 监测助手: 降级观察也失败', e2);
           return false;
         }
       }
     }
 
-    // 智能判断是否需要扫描：过滤掉样式变化、属性变化等不相关的变化
     function shouldTriggerScan(mutation: MutationRecord): boolean {
-      // 只关注节点添加和文本内容变化
       if (mutation.addedNodes.length > 0) {
-        // 检查添加的节点是否包含文本内容
         for (let i = 0; i < mutation.addedNodes.length; i++) {
           const node = mutation.addedNodes[i];
-          if (node.nodeType === Node.TEXT_NODE || 
-              (node.nodeType === Node.ELEMENT_NODE && (node as Element).textContent)) {
+          if (
+            node.nodeType === Node.TEXT_NODE ||
+            (node.nodeType === Node.ELEMENT_NODE && (node as Element).textContent)
+          ) {
             return true;
           }
         }
       }
-      
       if (mutation.type === 'characterData') {
-        // 文本节点内容变化
         return true;
       }
-
-      // 忽略属性变化、样式变化等
+      if (mutation.removedNodes.length > 0) {
+        for (let i = 0; i < mutation.removedNodes.length; i++) {
+          const node = mutation.removedNodes[i];
+          if (
+            node.nodeType === Node.ELEMENT_NODE &&
+            (node as Element).hasAttribute?.('data-monitor3024')
+          ) {
+            return true;
+          }
+        }
+      }
       return false;
     }
 
@@ -321,31 +453,25 @@ export default defineContentScript({
             if (shouldTriggerScan(mutation)) {
               relevantMutations++;
               shouldScan = true;
-              // 如果发现多个相关变化，直接触发扫描
-              if (relevantMutations > 3) {
-                break;
-              }
+              if (relevantMutations > 3) break;
             }
           } catch (e) {
-            console.warn('3024 监测助手: 处理 mutation 时出错', e);
-            // 继续处理其他 mutations
+            console.warn('3024 监测助手: 处理 mutation 出错', e);
           }
         }
 
-        // 只有在有相关变化时才触发扫描
         if (shouldScan) {
           debouncedScan();
         }
       } catch (e) {
         console.error('3024 监测助手: MutationObserver 回调出错', e);
-        // 尝试重新初始化 observer
         try {
           observer.disconnect();
           if (document.body) {
             safeObserve(document.body, {
               childList: true,
               subtree: true,
-              characterData: true
+              characterData: true,
             });
           }
         } catch (e2) {
@@ -354,50 +480,83 @@ export default defineContentScript({
       }
     });
 
-    // 开始观察DOM变化
-    if (document.body) {
-      const observeSuccess = safeObserve(document.body, {
-        childList: true,
-        subtree: true,
-        characterData: true
-      });
-      if (!observeSuccess) {
-        console.warn('3024 监测助手: 无法观察 document.body，将使用轮询方式');
-        // 如果观察失败，使用轮询作为备选方案
-        setInterval(() => {
-          try {
-            scanForText();
-          } catch (e) {
-            console.error('3024 监测助手: 轮询扫描出错', e);
-          }
-        }, 5000);
-      }
-    } else {
-      // 如果body还不存在，等待它出现
-      const bodyObserver = new MutationObserver(() => {
-        try {
-          if (document.body) {
-            const observeSuccess = safeObserve(document.body, {
-              childList: true,
-              subtree: true,
-              characterData: true
-            });
-            if (observeSuccess) {
-              bodyObserver.disconnect();
-            }
-          }
-        } catch (e) {
-          console.error('3024 监测助手: bodyObserver 回调出错', e);
-        }
-      });
-      
-      try {
-        bodyObserver.observe(document.documentElement, {
-          childList: true
+    function startObserving() {
+      if (document.body) {
+        const ok = safeObserve(document.body, {
+          childList: true,
+          subtree: true,
+          characterData: true,
         });
-      } catch (e) {
-        console.error('3024 监测助手: 无法观察 documentElement', e);
+        if (!ok) {
+          console.warn('3024 监测助手: 无法观察 body，启用轮询兜底');
+          setInterval(() => {
+            try {
+              runScan();
+            } catch (e) {
+              console.error('3024 监测助手: 轮询出错', e);
+            }
+          }, 5000);
+        }
       }
     }
+
+    // ---- SPA navigation detection ----
+    let lastUrl = location.href;
+    function onUrlChange() {
+      if (location.href !== lastUrl) {
+        lastUrl = location.href;
+        console.log('3024 监测助手: 检测到SPA导航', lastUrl);
+        clearAllHighlights();
+        if (checkInterval) {
+          clearInterval(checkInterval);
+          checkInterval = null;
+        }
+        if (currentStatus) {
+          updateStatus(false);
+        }
+        setTimeout(() => runScan({ force: true }), 300);
+        setTimeout(() => runScan({ force: true }), 1000);
+      }
+    }
+
+    function hookHistoryMethod(method: 'pushState' | 'replaceState') {
+      const original = (history as any)[method] as (...args: unknown[]) => unknown;
+      (history as any)[method] = function (...args: unknown[]) {
+        const result = original.apply(this, args);
+        setTimeout(onUrlChange, 0);
+        return result;
+      };
+    }
+
+    hookHistoryMethod('pushState');
+    hookHistoryMethod('replaceState');
+    window.addEventListener('popstate', onUrlChange);
+
+    // ---- Initialization ----
+    async function init() {
+      await initTabId();
+
+      if (document.body) {
+        startObserving();
+        runScan();
+      } else {
+        const bodyObserver = new MutationObserver(() => {
+          if (document.body) {
+            startObserving();
+            runScan();
+            bodyObserver.disconnect();
+          }
+        });
+        bodyObserver.observe(document.documentElement, { childList: true, subtree: true });
+      }
+
+      if (document.readyState !== 'complete') {
+        window.addEventListener('load', () => runScan(), { once: true });
+      }
+
+      setTimeout(() => runScan(), SCAN_CONSTANTS.INITIAL_SCAN_DELAY_MS);
+    }
+
+    init();
   },
 });

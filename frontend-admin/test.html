@@ -111,11 +111,39 @@
         <div class="test-section">
             <p>下方是一个包含"查看3024结果"文字的按钮，扩展程序应该能够自动检测并高亮它：</p>
             <div class="test-button">
-                <button>查看3024结果</button>
+                <button id="target-btn">查看3024结果</button>
             </div>
             <p style="font-size: 14px; color: #999; margin-top: 10px;">
                 如果扩展程序正常工作，这个按钮会被红色边框高亮，并在上方显示"已点击3024"标签。
             </p>
+        </div>
+
+        <h2>动态内容测试</h2>
+        <div class="test-section">
+            <p>点击下方按钮模拟动态文本替换（目标文字消失后再出现）：</p>
+            <div class="test-button">
+                <button id="dynamic-target">查看3024结果</button>
+            </div>
+            <div style="margin-top: 15px; display: flex; gap: 10px; flex-wrap: wrap;">
+                <button onclick="replaceText()" style="padding: 8px 16px; cursor: pointer;">替换为其他文字</button>
+                <button onclick="restoreText()" style="padding: 8px 16px; cursor: pointer;">恢复目标文字</button>
+                <button onclick="delayedReplace()" style="padding: 8px 16px; cursor: pointer;">3秒后替换</button>
+                <button onclick="delayedRestore()" style="padding: 8px 16px; cursor: pointer;">3秒后恢复</button>
+            </div>
+            <p style="font-size: 14px; color: #999; margin-top: 10px;">
+                <strong>验证点：</strong>替换后高亮应消失、popup 应恢复"监测中"；恢复后应重新高亮并显示"已锁定"。
+            </p>
+        </div>
+
+        <div class="test-section">
+            <p>SPA 路由模拟（不刷新页面切换内容）：</p>
+            <div style="margin-top: 10px; display: flex; gap: 10px;">
+                <button onclick="navigateTo('page1')" style="padding: 8px 16px; cursor: pointer;">页面A（有目标）</button>
+                <button onclick="navigateTo('page2')" style="padding: 8px 16px; cursor: pointer;">页面B（无目标）</button>
+            </div>
+            <div id="spa-container" style="margin-top: 15px; padding: 15px; background: #fff; border-radius: 4px; min-height: 60px;">
+                <button>查看3024结果</button>
+            </div>
         </div>
 
         <h2>测试流程说明</h2>
@@ -198,5 +226,32 @@
 
         <a href="/" class="back-link">← 返回首页</a>
     </div>
+
+    <script>
+        function replaceText() {
+            var el = document.getElementById('dynamic-target');
+            if (el) el.textContent = '已处理完成';
+        }
+        function restoreText() {
+            var el = document.getElementById('dynamic-target');
+            if (el) el.textContent = '查看3024结果';
+        }
+        function delayedReplace() {
+            setTimeout(replaceText, 3000);
+        }
+        function delayedRestore() {
+            setTimeout(restoreText, 3000);
+        }
+        function navigateTo(page) {
+            var container = document.getElementById('spa-container');
+            if (page === 'page1') {
+                container.innerHTML = '<button>查看3024结果</button>';
+                history.pushState({ page: page }, '', '#page1');
+            } else {
+                container.innerHTML = '<p>这是页面B，没有目标文字。</p>';
+                history.pushState({ page: page }, '', '#page2');
+            }
+        }
+    </script>
 </body>
 </html>

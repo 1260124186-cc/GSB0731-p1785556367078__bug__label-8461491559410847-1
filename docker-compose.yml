@@ -1,0 +1,11 @@
+services:
+  extension-builder:
+    build:
+      context: ./frontend-admin
+      dockerfile: Dockerfile  # 使用国内镜像版本，如果网络正常可改为 Dockerfile
+    ports:
+      - "8081:80"
+    volumes:
+      - ./frontend-admin/dist:/usr/share/nginx/html/dist  # Optional: mount local dist if needed
+    platform: linux/amd64 # Or leave auto to support multi-arch naturally
+    restart: always

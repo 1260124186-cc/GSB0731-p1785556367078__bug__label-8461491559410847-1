@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>3024 扩展测试页面</title>
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            max-width: 900px;
+            margin: 50px auto;
+            padding: 20px;
+            background: #f5f5f5;
+        }
+        .container {
+            background: white;
+            padding: 30px;
+            border-radius: 8px;
+            box-shadow: 0 2px 8px rgba(0,0,0,0.1);
+        }
+        h1 {
+            color: #333;
+            margin-bottom: 20px;
+            border-bottom: 2px solid #e0e0e0;
+            padding-bottom: 10px;
+        }
+        h2 {
+            color: #555;
+            margin-top: 30px;
+            margin-bottom: 15px;
+            font-size: 18px;
+        }
+        p {
+            color: #666;
+            line-height: 1.8;
+            margin-bottom: 15px;
+        }
+        .test-section {
+            background: #f9f9f9;
+            padding: 20px;
+            border-radius: 6px;
+            margin: 20px 0;
+            border-left: 4px solid #4CAF50;
+        }
+        .test-button {
+            margin: 15px 0;
+        }
+        .step {
+            background: #fff;
+            padding: 15px;
+            margin: 10px 0;
+            border-radius: 4px;
+            border-left: 3px solid #2196F3;
+        }
+        .step-number {
+            display: inline-block;
+            background: #2196F3;
+            color: white;
+            width: 24px;
+            height: 24px;
+            line-height: 24px;
+            text-align: center;
+            border-radius: 50%;
+            margin-right: 10px;
+            font-weight: bold;
+            font-size: 14px;
+        }
+        .note {
+            background: #fff3cd;
+            border-left: 4px solid #ffc107;
+            padding: 15px;
+            margin: 20px 0;
+            border-radius: 4px;
+        }
+        .note strong {
+            color: #856404;
+        }
+        .back-link {
+            display: inline-block;
+            margin-top: 30px;
+            color: #0066cc;
+            text-decoration: none;
+            padding: 8px 16px;
+            background: #f0f0f0;
+            border-radius: 4px;
+        }
+        .back-link:hover {
+            background: #e0e0e0;
+            text-decoration: none;
+        }
+        ul {
+            margin: 10px 0;
+            padding-left: 20px;
+        }
+        li {
+            margin: 8px 0;
+            color: #666;
+            line-height: 1.6;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>3024 扩展测试页面</h1>
+        
+        <div class="note">
+            <strong>📌 重要提示：</strong>本页面仅用于测试扩展程序功能。页面本身不会添加任何边框或标识，所有的高亮效果和"已点击3024"标识都由扩展程序自动添加。
+        </div>
+
+        <h2>测试目标元素</h2>
+        <div class="test-section">
+            <p>下方是一个包含"查看3024结果"文字的按钮，扩展程序应该能够自动检测并高亮它：</p>
+            <div class="test-button">
+                <button>查看3024结果</button>
+            </div>
+            <p style="font-size: 14px; color: #999; margin-top: 10px;">
+                如果扩展程序正常工作，这个按钮会被红色边框高亮，并在上方显示"已点击3024"标签。
+            </p>
+        </div>
+
+        <h2>测试流程说明</h2>
+        
+        <div class="step">
+            <span class="step-number">1</span>
+            <strong>安装扩展程序</strong>
+            <ul>
+                <li>打开 Chrome 浏览器，访问 <code>chrome://extensions/</code></li>
+                <li>开启右上角的"开发者模式"</li>
+                <li>点击"加载已解压的扩展程序"</li>
+                <li>选择扩展程序的构建输出目录（通常是 <code>.output/chrome-mv3</code> 或 <code>dist/chrome-mv3</code>）</li>
+            </ul>
+        </div>
+
+        <div class="step">
+            <span class="step-number">2</span>
+            <strong>访问测试页面</strong>
+            <ul>
+                <li>确保扩展程序已成功加载（扩展图标出现在浏览器工具栏）</li>
+                <li>访问本测试页面：<code>http://localhost:8081/test.html</code></li>
+                <li>如果页面已经打开，请刷新页面（F5 或 Cmd+R）</li>
+            </ul>
+        </div>
+
+        <div class="step">
+            <span class="step-number">3</span>
+            <strong>观察检测效果</strong>
+            <ul>
+                <li>页面加载后，扩展程序会自动扫描页面内容</li>
+                <li>如果检测到包含"查看3024结果"的元素，应该看到：</li>
+                <ul>
+                    <li>元素被红色边框（4px）高亮显示</li>
+                    <li>元素上方出现红色标签，显示"已点击3024"</li>
+                    <li>元素周围有红色阴影效果</li>
+                </ul>
+                <li>如果未检测到，元素保持原样，不会有任何高亮效果</li>
+            </ul>
+        </div>
+
+        <div class="step">
+            <span class="step-number">4</span>
+            <strong>检查扩展状态</strong>
+            <ul>
+                <li>点击浏览器工具栏中的扩展程序图标</li>
+                <li>查看弹出窗口中的状态显示：</li>
+                <ul>
+                    <li><strong>已点击3024</strong>：表示检测到目标文字，状态为绿色，显示"已锁定"</li>
+                    <li><strong>未点击3024</strong>：表示未检测到目标文字，状态为灰色，显示"监测中"</li>
+                </ul>
+                <li>可以点击"手动刷新状态"按钮重新检查</li>
+            </ul>
+        </div>
+
+        <div class="step">
+            <span class="step-number">5</span>
+            <strong>调试信息（可选）</strong>
+            <ul>
+                <li>打开浏览器开发者工具（F12 或 Cmd+Option+I）</li>
+                <li>切换到"Console"（控制台）标签</li>
+                <li>查看扩展程序输出的日志信息：</li>
+                <ul>
+                    <li><code>3024 监测助手: 内容脚本已加载</code></li>
+                    <li><code>3024 监测助手: 开始扫描页面...</code></li>
+                    <li><code>3024 监测助手: ✅ 已找到目标文字！</code> 或 <code>3024 监测助手: ❌ 未找到目标文字。</code></li>
+                </ul>
+                <li>如果遇到问题，这些日志可以帮助排查原因</li>
+            </ul>
+        </div>
+
+        <div class="note">
+            <strong>💡 提示：</strong>
+            <ul>
+                <li>如果扩展程序未检测到元素，请检查浏览器控制台是否有错误信息</li>
+                <li>确保扩展程序已正确安装并启用</li>
+                <li>如果页面是动态加载的，扩展程序会在内容变化时自动重新扫描</li>
+                <li>扩展程序每30秒会自动重新扫描一次（仅在未检测到目标文字时）</li>
+            </ul>
+        </div>
+
+        <a href="/" class="back-link">← 返回首页</a>
+    </div>
+</body>
+</html>

@@ -1,31 +1,18 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted } from 'vue';
 import { ElMessage } from 'element-plus';
+import { storage } from 'wxt/storage';
+import { STORAGE_KEYS, MESSAGE_TYPES, SCAN_CONSTANTS } from '../../utils/constants';
 
 const status = ref<boolean>(false);
 const loading = ref<boolean>(false);
-const countdown = ref<number>(30);
+const countdown = ref<number>(SCAN_CONSTANTS.COUNTDOWN_SECONDS);
+
 let countdownTimer: ReturnType<typeof setTimeout> | null = null;
+let currentTabId: number | null = null;
+let scanToken = 0;
+let isAutoScanning = false;
 
-// 倒计时递减
-function tick() {
-  if (countdown.value > 1) {
-    countdown.value--;
-    countdownTimer = setTimeout(tick, 1000);
-  } else {
-    countdown.value = 0;
-    doAutoScan();
-  }
-}
-
-// 启动倒计时
-function startCountdown() {
-  stopCountdown();
-  countdown.value = 30;
-  countdownTimer = setTimeout(tick, 1000);
-}
-
-// 停止倒计时
 function stopCountdown() {
   if (countdownTimer) {
     clearTimeout(countdownTimer);
@@ -33,139 +20,254 @@ function stopCountdown() {
   }
 }
 
-// 自动扫描
-async function doAutoScan() {
-  loading.value = true;
-  // 最少显示1秒loading
-  const startTime = Date.now();
-  await checkStatus(true);
-  const elapsed = Date.now() - startTime;
-  if (elapsed < 1000) {
-    await new Promise(resolve => setTimeout(resolve, 1000 - elapsed));
-  }
-  loading.value = false;
+function startCountdown() {
+  stopCountdown();
+  countdown.value = SCAN_CONSTANTS.COUNTDOWN_SECONDS;
+  tick();
+}
 
-  if (!status.value) {
-    startCountdown();
+function tick() {
+  if (countdown.value > 1) {
+    countdown.value--;
+    countdownTimer = setTimeout(tick, 1000);
+  } else {
+    countdown.value = 0;
+    countdownTimer = null;
+    void doAutoScan();
   }
 }
 
-// 监听来自 background 的实时状态更新
-const messageListener = (message: any) => {
-  if (message.type === 'STATUS_CHANGED') {
-    const newStatus = !!message.found;
-    status.value = newStatus;
-    if (newStatus) {
-      stopCountdown();
-      loading.value = false;
-    } else if (!countdownTimer && !loading.value) {
-      startCountdown();
-    }
+function syncUiState(found: boolean) {
+  status.value = found;
+  if (found) {
+    stopCountdown();
+    loading.value = false;
   }
-};
+}
 
-// 检查状态函数
-const checkStatus = async (silent = false) => {
+async function readStoredTabStatus(tabId: number): Promise<boolean> {
+  try {
+    const val = await storage.getItem<boolean>(STORAGE_KEYS.tabStatus(tabId));
+    return !!val;
+  } catch {
+    return false;
+  }
+}
+
+interface PopupMessage {
+  type: string;
+  found?: boolean;
+  tabId?: number;
+}
+
+interface ScanResponse {
+  found: boolean;
+  tabId?: number;
+}
+
+async function queryContentScript(tabId: number, trigger: boolean): Promise<boolean | null> {
+  try {
+    const msgType = trigger ? MESSAGE_TYPES.TRIGGER_SCAN : MESSAGE_TYPES.GET_STATUS;
+    const response = (await browser.tabs.sendMessage(tabId, {
+      type: msgType,
+      tabId,
+    })) as ScanResponse | undefined;
+    if (response && typeof response.found === 'boolean') {
+      return response.found;
+    }
+  } catch {
+    // content script not ready
+  }
+  return null;
+}
+
+async function ensureContentScript(tabId: number): Promise<boolean> {
+  try {
+    await browser.scripting?.executeScript?.({
+      target: { tabId },
+      files: ['content-scripts/content.js'],
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isInjectableUrl(url: string | undefined): boolean {
+  if (!url) return false;
+  if (url.startsWith('chrome://') || url.startsWith('chrome-extension://')) return false;
+  if (url.startsWith('about:')) return false;
+  return true;
+}
+
+async function checkStatus(silent = false): Promise<boolean> {
+  const token = ++scanToken;
+  loading.value = true;
+
   try {
     const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
-
-    if (!tab?.id) {
-      status.value = false;
-      return;
+    if (!tab?.id || !isInjectableUrl(tab.url)) {
+      if (token === scanToken) {
+        status.value = false;
+        loading.value = false;
+      }
+      return false;
     }
 
-    if (!tab.url || tab.url.startsWith('chrome://') || tab.url.startsWith('chrome-extension://')) {
-      status.value = false;
-      return;
+    currentTabId = tab.id;
+
+    // 1. Read stored status first for instant feedback
+    const stored = await readStoredTabStatus(tab.id);
+    if (token === scanToken) {
+      status.value = stored;
     }
 
-    let retries = 3;
-    let success = false;
+    // 2. Query content script (with retry)
+    let result: boolean | null = null;
+    let retries = SCAN_CONSTANTS.MAX_RETRIES;
 
-    while (retries > 0 && !success) {
-      try {
-        const response = await browser.tabs.sendMessage(tab.id, { type: 'TRIGGER_SCAN' });
-        if (response && typeof response.found === 'boolean') {
-          status.value = response.found;
-          success = true;
-          if (!silent) {
-            ElMessage.success('扫描完成');
-          }
-        }
-        break;
-      } catch (e: any) {
+    while (retries > 0 && result === null) {
+      result = await queryContentScript(tab.id, true);
+      if (result === null) {
         retries--;
         if (retries > 0) {
-          await new Promise(resolve => setTimeout(resolve, 500));
+          await new Promise((r) => setTimeout(r, SCAN_CONSTANTS.RETRY_DELAY_MS));
         }
       }
     }
 
-    // 尝试注入 content script
-    if (!success) {
-      try {
-        await browser.scripting?.executeScript?.({
-          target: { tabId: tab.id },
-          files: ['content-scripts/content.js']
-        });
-        await new Promise(resolve => setTimeout(resolve, 300));
-        const response = await browser.tabs.sendMessage(tab.id, { type: 'TRIGGER_SCAN' });
-        if (response && typeof response.found === 'boolean') {
-          status.value = response.found;
-          success = true;
-          if (!silent) {
-            ElMessage.success('扫描完成');
-          }
-        }
-      } catch (e) {
-        // 注入失败
+    // 3. Try injecting content script if failed
+    if (result === null) {
+      const injected = await ensureContentScript(tab.id);
+      if (injected) {
+        await new Promise((r) => setTimeout(r, 300));
+        result = await queryContentScript(tab.id, true);
       }
     }
 
-    if (!success) {
-      status.value = false;
-      if (!silent) {
-        ElMessage.warning('无法连接到页面');
-      }
+    if (token !== scanToken) return status.value;
+
+    if (result !== null) {
+      status.value = result;
+      if (!silent) ElMessage.success('扫描完成');
+    } else {
+      // Cannot connect; fall back to stored value
+      if (!silent) ElMessage.warning('无法连接到页面，使用缓存状态');
     }
 
     if (status.value) {
       stopCountdown();
     }
+
+    return status.value;
   } catch (e) {
     console.error('获取状态失败', e);
-    status.value = false;
-    if (!silent) {
-      ElMessage.error('扫描失败');
+    if (token === scanToken) {
+      status.value = false;
+      if (!silent) ElMessage.error('扫描失败');
+    }
+    return false;
+  } finally {
+    if (token === scanToken) {
+      loading.value = false;
     }
   }
-};
+}
 
-// 手动刷新
-const manualRefresh = async () => {
+async function doAutoScan() {
+  if (isAutoScanning) return;
+  isAutoScanning = true;
+  loading.value = true;
+
+  const startTime = Date.now();
+  const found = await checkStatus(true);
+  const elapsed = Date.now() - startTime;
+
+  if (elapsed < 1000) {
+    await new Promise((r) => setTimeout(r, 1000 - elapsed));
+  }
+
+  loading.value = false;
+  isAutoScanning = false;
+
+  if (!found) {
+    startCountdown();
+  }
+}
+
+async function manualRefresh() {
   if (loading.value) return;
   stopCountdown();
   loading.value = true;
-  // 最少显示1秒loading
+
   const startTime = Date.now();
   await checkStatus(false);
   const elapsed = Date.now() - startTime;
+
   if (elapsed < 1000) {
-    await new Promise(resolve => setTimeout(resolve, 1000 - elapsed));
+    await new Promise((r) => setTimeout(r, 1000 - elapsed));
   }
+
   loading.value = false;
   if (!status.value) {
     startCountdown();
   }
-};
+}
 
-// 监听标签页切换
-const handleTabChange = async () => {
+async function handleTabSwitch() {
   stopCountdown();
+  scanToken++;
   loading.value = true;
-  await checkStatus(true);
-  loading.value = false;
-  if (!status.value) {
+
+  try {
+    const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+    if (!tab?.id || !isInjectableUrl(tab.url)) {
+      currentTabId = tab?.id ?? null;
+      status.value = false;
+      loading.value = false;
+      return;
+    }
+
+    currentTabId = tab.id;
+
+    // Instantly load cached status for this tab
+    const stored = await readStoredTabStatus(tab.id);
+    status.value = stored;
+    loading.value = false;
+
+    if (stored) {
+      // Already found in this tab; verify silently in background
+      queryContentScript(tab.id, false).then((res) => {
+        if (res !== null && currentTabId === tab.id) {
+          status.value = res;
+          if (!res) startCountdown();
+        }
+      });
+    } else {
+      // Not found — start countdown and do a triggered scan
+      startCountdown();
+      checkStatus(true).then((found) => {
+        if (!found && currentTabId === tab.id) {
+          stopCountdown();
+          startCountdown();
+        }
+      });
+    }
+  } catch {
+    loading.value = false;
+    startCountdown();
+  }
+}
+
+const messageListener = (message: unknown) => {
+  const msg = message as PopupMessage;
+  if (msg.type !== MESSAGE_TYPES.STATUS_CHANGED) return;
+  if (msg.tabId != null && currentTabId != null && msg.tabId !== currentTabId) return;
+
+  const newStatus = !!msg.found;
+  syncUiState(newStatus);
+
+  if (!newStatus && !countdownTimer && !loading.value && !isAutoScanning) {
     startCountdown();
   }
 };
@@ -174,14 +276,22 @@ let tabUpdateListener: ((tabId: number, changeInfo: any) => void) | null = null;
 
 onMounted(async () => {
   browser.runtime.onMessage.addListener(messageListener);
-  browser.tabs.onActivated.addListener(handleTabChange);
+  browser.tabs.onActivated.addListener(handleTabSwitch);
 
   tabUpdateListener = (tabId: number, changeInfo: any) => {
-    if (changeInfo.status === 'complete') {
-      handleTabChange();
+    if (changeInfo.status === 'complete' && tabId === currentTabId) {
+      handleTabSwitch();
     }
   };
   browser.tabs.onUpdated.addListener(tabUpdateListener);
+
+  // Initial load: read stored status first for instant display
+  const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+  if (tab?.id && isInjectableUrl(tab.url)) {
+    currentTabId = tab.id;
+    const stored = await readStoredTabStatus(tab.id);
+    status.value = stored;
+  }
 
   loading.value = true;
   await checkStatus(true);
@@ -194,7 +304,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   browser.runtime.onMessage.removeListener(messageListener);
-  browser.tabs.onActivated.removeListener(handleTabChange);
+  browser.tabs.onActivated.removeListener(handleTabSwitch);
   if (tabUpdateListener) {
     browser.tabs.onUpdated.removeListener(tabUpdateListener);
   }
@@ -232,7 +342,6 @@ onUnmounted(() => {
         <div class="status-desc">
           {{ loading ? '正在扫描页面' : (status ? '目标元素已定位并高亮显示' : '每30秒自动重新扫描页面') }}
         </div>
-        <!-- 固定高度区域，防止布局跳动 -->
         <div class="countdown-wrapper">
           <div v-if="!status && !loading" class="countdown">
             <el-icon><Timer /></el-icon>

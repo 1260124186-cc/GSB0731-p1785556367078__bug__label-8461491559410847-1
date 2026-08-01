@@ -12,6 +12,7 @@
     "zip": "wxt zip",
     "zip:firefox": "wxt zip -b firefox",
     "compile": "vue-tsc --noEmit",
+    "verify": "node scripts/verify.mjs",
     "postinstall": "wxt prepare"
   },
   "dependencies": {

@@ -1,6 +1,5 @@
 import { defineContentScript } from 'wxt/sandbox';
-import { storage } from 'wxt/storage';
-import { TARGET_TEXT, STORAGE_KEYS, UI_CONSTANTS } from '../utils/constants';
+import { TARGET_TEXT, MESSAGE_TYPES, UI_CONSTANTS } from '../utils/constants';
 
 export default defineContentScript({
   matches: ['<all_urls>'],
@@ -10,34 +9,30 @@ export default defineContentScript({
     let checkInterval: NodeJS.Timeout | null = null;
     let currentStatus = false; // 保存当前状态
 
+    // 从 DOM 实测当前状态：先校验并清理失效标记，再以存活标记为准
+    function measureStatus(): boolean {
+      validateMarks();
+      return !!document.querySelector('[data-monitor3024="true"]');
+    }
+
     // 监听来自 popup 的消息
-    browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
-      if (message.type === 'GET_STATUS') {
-        console.log('3024 监测助手: 收到状态查询，当前状态:', currentStatus);
-        // 检查是否有已标记的元素，确保状态准确
-        const hasMarked = document.querySelector('[data-monitor3024="true"]');
-        const actualStatus = !!hasMarked;
+    browser.runtime.onMessage.addListener((message: any, sender, sendResponse): true => {
+      if (message.type === MESSAGE_TYPES.GET_STATUS) {
+        const actualStatus = measureStatus();
         if (actualStatus !== currentStatus) {
-          currentStatus = actualStatus;
           updateStatus(actualStatus);
         }
-        sendResponse({ found: currentStatus });
-      } else if (message.type === 'TRIGGER_SCAN') {
-        console.log('3024 监测助手: 收到扫描请求，立即扫描');
-        // 执行扫描并等待完成
-        scanForText();
-        // 延迟一点返回，确保状态已更新
-        setTimeout(() => {
-          // 再次检查是否有已标记的元素
-          const hasMarked = document.querySelector('[data-monitor3024="true"]');
-          const actualStatus = !!hasMarked;
-          if (actualStatus !== currentStatus) {
-            currentStatus = actualStatus;
-            updateStatus(actualStatus);
-          }
-          sendResponse({ found: currentStatus });
-        }, 100);
-        return true; // 保持消息通道开放
+        sendResponse({ found: actualStatus });
+      } else if (message.type === MESSAGE_TYPES.TRIGGER_SCAN) {
+        console.log('3024 监测助手: 收到扫描请求，强制扫描');
+        // 强制扫描：绕过节流，保证倒计时结束/手动刷新时一定会真正扫描
+        scanForText(true);
+        // 扫描是同步的，直接实测 DOM 后返回，不再用 setTimeout 猜测
+        const actualStatus = measureStatus();
+        if (actualStatus !== currentStatus) {
+          updateStatus(actualStatus);
+        }
+        sendResponse({ found: actualStatus });
       }
       return true;
     });
@@ -45,27 +40,28 @@ export default defineContentScript({
     async function updateStatus(found: boolean) {
       currentStatus = found; // 更新本地状态
       try {
-        await storage.setItem(STORAGE_KEYS.FOUND_3024, found);
-        console.log('3024 监测助手: 状态已更新到存储', found);
-        // 通过 background 广播状态变化
-        try {
-          await browser.runtime.sendMessage({ type: 'STATUS_UPDATE', found });
-        } catch (e) {
-          // background 可能还没准备好，忽略
-        }
+        // 上报 background，由其按 tabId 持久化并广播（content 不再写全局存储，避免跨标签页串扰）
+        await browser.runtime.sendMessage({ type: MESSAGE_TYPES.STATUS_UPDATE, found });
       } catch (e) {
-        console.error('3024 监测助手: 更新状态失败', e);
+        // background 可能还没准备好，忽略
       }
     }
+
+    const LABEL_CLASS = 'monitor3024-label';
 
     function highlightElement(element: Element) {
       if (element instanceof HTMLElement) {
         if (element.dataset.monitor3024 === 'true') return;
 
+        // 保存原始内联样式与定位，供失效清理时还原
+        element.dataset.monitor3024Style = element.style.cssText;
+        element.dataset.monitor3024Position = element.style.position;
+
         element.style.cssText += UI_CONSTANTS.HIGHLIGHT_STYLE;
         element.dataset.monitor3024 = 'true';
 
         const label = document.createElement('div');
+        label.className = LABEL_CLASS;
         label.innerText = '已点击3024';
         label.style.cssText = UI_CONSTANTS.LABEL_STYLE;
 
@@ -77,23 +73,52 @@ export default defineContentScript({
       }
     }
 
+    // 移除单个元素上的标记：还原样式、移除标签、清除标记属性
+    function unmarkElement(element: HTMLElement) {
+      element.querySelectorAll(`.${LABEL_CLASS}`).forEach((label) => label.remove());
+      element.style.cssText = element.dataset.monitor3024Style || '';
+      delete element.dataset.monitor3024;
+      delete element.dataset.monitor3024Style;
+      delete element.dataset.monitor3024Position;
+    }
+
+    // 校验所有已标记元素：元素已脱离文档或不再包含目标文本即判定失效并清理
+    // 返回是否仍有有效标记存活
+    function validateMarks(): boolean {
+      const marked = document.querySelectorAll<HTMLElement>('[data-monitor3024="true"]');
+      let valid = 0;
+      marked.forEach((element) => {
+        const stillValid = element.isConnected && (element.textContent || '').includes(TARGET_TEXT);
+        if (stillValid) {
+          valid++;
+        } else {
+          console.log('3024 监测助手: 清理失效标记', element.tagName);
+          unmarkElement(element);
+        }
+      });
+      return valid > 0;
+    }
+
     // 扫描节流：避免短时间内重复扫描（初始加载与 MutationObserver 共用）
     let lastScanTime = 0;
     const MIN_SCAN_INTERVAL_MS = 600; // 最小扫描间隔，减少重复扫描
 
-    function scanForText() {
+    function scanForText(force = false) {
       if (!document.body) {
         console.log('3024 监测助手: body不存在，跳过扫描');
         return;
       }
 
       const now = Date.now();
-      if (now - lastScanTime < MIN_SCAN_INTERVAL_MS) {
-        return; // 节流：距上次扫描过近则跳过
+      if (!force && now - lastScanTime < MIN_SCAN_INTERVAL_MS) {
+        return; // 节流：距上次扫描过近则跳过（强制扫描除外）
       }
       lastScanTime = now;
 
       console.log('3024 监测助手: 开始扫描页面...', { targetText: TARGET_TEXT });
+
+      // 扫描前先校验并清理失效标记，不允许用旧标记直接判定 found
+      validateMarks();
 
       let found = false;
       let markedCount = 0;
@@ -176,9 +201,9 @@ export default defineContentScript({
         }
       }
 
-      // 检查是否有已标记的元素（可能之前已经标记过）
-      const hasMarked = document.querySelector('[data-monitor3024="true"]');
-      const actualFound = found || !!hasMarked;
+      // 最终状态 = 本次新标记 || 校验后仍存活的有效标记（旧标记已在扫描前清理）
+      const hasValidMarked = !!document.querySelector('[data-monitor3024="true"]');
+      const actualFound = found || hasValidMarked;
       
       if (actualFound) {
         console.log(`3024 监测助手: ✅ 共找到并标记了 ${markedCount} 个元素`);

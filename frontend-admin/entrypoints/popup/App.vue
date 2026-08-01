@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted } from 'vue';
 import { ElMessage } from 'element-plus';
+import { MESSAGE_TYPES } from '../../utils/constants';
 
 const status = ref<boolean>(false);
 const loading = ref<boolean>(false);
 const countdown = ref<number>(30);
+const activeTabId = ref<number | null>(null); // 当前激活标签页，用于过滤状态广播
 let countdownTimer: ReturnType<typeof setTimeout> | null = null;
 
 // 倒计时递减
@@ -50,9 +52,23 @@ async function doAutoScan() {
   }
 }
 
+// 恢复指定标签页的持久化状态（切换标签页/打开 popup 时避免结果丢失）
+const restoreTabStatus = async (tabId: number) => {
+  try {
+    const resp: any = await browser.runtime.sendMessage({ type: MESSAGE_TYPES.GET_TAB_STATUS, tabId });
+    if (resp && typeof resp.found === 'boolean') {
+      status.value = resp.found;
+    }
+  } catch (e) {
+    // background 未就绪时忽略，后续扫描会校正
+  }
+};
+
 // 监听来自 background 的实时状态更新
 const messageListener = (message: any) => {
-  if (message.type === 'STATUS_CHANGED') {
+  if (message.type === MESSAGE_TYPES.STATUS_CHANGED) {
+    // 只采纳当前激活标签页的状态，忽略其他标签页的广播
+    if (activeTabId.value != null && message.tabId !== activeTabId.value) return;
     const newStatus = !!message.found;
     status.value = newStatus;
     if (newStatus) {
@@ -70,9 +86,12 @@ const checkStatus = async (silent = false) => {
     const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
 
     if (!tab?.id) {
+      activeTabId.value = null;
       status.value = false;
       return;
     }
+
+    activeTabId.value = tab.id;
 
     if (!tab.url || tab.url.startsWith('chrome://') || tab.url.startsWith('chrome-extension://')) {
       status.value = false;
@@ -84,7 +103,7 @@ const checkStatus = async (silent = false) => {
 
     while (retries > 0 && !success) {
       try {
-        const response = await browser.tabs.sendMessage(tab.id, { type: 'TRIGGER_SCAN' });
+        const response: any = await browser.tabs.sendMessage(tab.id, { type: MESSAGE_TYPES.TRIGGER_SCAN });
         if (response && typeof response.found === 'boolean') {
           status.value = response.found;
           success = true;
@@ -109,7 +128,7 @@ const checkStatus = async (silent = false) => {
           files: ['content-scripts/content.js']
         });
         await new Promise(resolve => setTimeout(resolve, 300));
-        const response = await browser.tabs.sendMessage(tab.id, { type: 'TRIGGER_SCAN' });
+        const response: any = await browser.tabs.sendMessage(tab.id, { type: MESSAGE_TYPES.TRIGGER_SCAN });
         if (response && typeof response.found === 'boolean') {
           status.value = response.found;
           success = true;
@@ -163,6 +182,13 @@ const manualRefresh = async () => {
 const handleTabChange = async () => {
   stopCountdown();
   loading.value = true;
+  // 先查询激活标签页并恢复其持久化状态，避免切换后结果丢失/闪动
+  const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+  activeTabId.value = tab?.id ?? null;
+  if (activeTabId.value != null) {
+    await restoreTabStatus(activeTabId.value);
+  }
+  // 再触发一次真实扫描校正状态
   await checkStatus(true);
   loading.value = false;
   if (!status.value) {
@@ -177,13 +203,20 @@ onMounted(async () => {
   browser.tabs.onActivated.addListener(handleTabChange);
 
   tabUpdateListener = (tabId: number, changeInfo: any) => {
-    if (changeInfo.status === 'complete') {
+    // 只关心当前激活标签页的加载完成事件
+    if (changeInfo.status === 'complete' && tabId === activeTabId.value) {
       handleTabChange();
     }
   };
   browser.tabs.onUpdated.addListener(tabUpdateListener);
 
   loading.value = true;
+  // 先恢复当前标签页的持久化状态，再扫描校正
+  const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+  activeTabId.value = tab?.id ?? null;
+  if (activeTabId.value != null) {
+    await restoreTabStatus(activeTabId.value);
+  }
   await checkStatus(true);
   loading.value = false;
 

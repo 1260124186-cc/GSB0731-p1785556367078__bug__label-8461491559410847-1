@@ -1,99 +1,98 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted } from 'vue';
 import { ElMessage } from 'element-plus';
+import {
+  MESSAGE_TYPES,
+  SCAN_INTERVAL_SECONDS,
+  type StatusPayload,
+} from '../../utils/constants';
+import { readTabStatus } from '../../utils/tab-status';
 
 const status = ref<boolean>(false);
 const loading = ref<boolean>(false);
-const countdown = ref<number>(30);
-let countdownTimer: ReturnType<typeof setTimeout> | null = null;
+// 倒计时由内容脚本驱动，popup 仅做展示；null 表示当前无待扫描。
+const countdown = ref<number | null>(SCAN_INTERVAL_SECONDS);
+// 当前 popup 关注的标签页 id，用于过滤广播，避免其它标签页状态串台。
+let currentTabId: number | null = null;
+let displayTimer: ReturnType<typeof setInterval> | null = null;
 
-// 倒计时递减
-function tick() {
-  if (countdown.value > 1) {
-    countdown.value--;
-    countdownTimer = setTimeout(tick, 1000);
-  } else {
-    countdown.value = 0;
-    doAutoScan();
-  }
+// 应用内容脚本返回的状态负载。
+function applyPayload(payload: StatusPayload | null | undefined) {
+  if (!payload || typeof payload.found !== 'boolean') return;
+  status.value = payload.found;
+  countdown.value = payload.found ? null : (payload.nextScanInSeconds ?? SCAN_INTERVAL_SECONDS);
 }
 
-// 启动倒计时
-function startCountdown() {
-  stopCountdown();
-  countdown.value = 30;
-  countdownTimer = setTimeout(tick, 1000);
-}
-
-// 停止倒计时
-function stopCountdown() {
-  if (countdownTimer) {
-    clearTimeout(countdownTimer);
-    countdownTimer = null;
-  }
-}
-
-// 自动扫描
-async function doAutoScan() {
-  loading.value = true;
-  // 最少显示1秒loading
-  const startTime = Date.now();
-  await checkStatus(true);
-  const elapsed = Date.now() - startTime;
-  if (elapsed < 1000) {
-    await new Promise(resolve => setTimeout(resolve, 1000 - elapsed));
-  }
-  loading.value = false;
-
-  if (!status.value) {
-    startCountdown();
-  }
-}
-
-// 监听来自 background 的实时状态更新
-const messageListener = (message: any) => {
-  if (message.type === 'STATUS_CHANGED') {
-    const newStatus = !!message.found;
-    status.value = newStatus;
-    if (newStatus) {
-      stopCountdown();
-      loading.value = false;
-    } else if (!countdownTimer && !loading.value) {
-      startCountdown();
+// 本地展示用递减：仅平滑显示，倒计时结束的重扫由内容脚本负责，
+// 归零后 popup 主动向内容脚本再取一次最新状态以保持同步。
+function startDisplayTicker() {
+  stopDisplayTicker();
+  displayTimer = setInterval(() => {
+    if (status.value || countdown.value === null) return;
+    if (countdown.value > 0) {
+      countdown.value--;
     }
+    if (countdown.value <= 0) {
+      // 内容脚本此刻应已自动重扫，拉取最新结果刷新展示。
+      syncFromTab(true, false);
+    }
+  }, 1000);
+}
+
+function stopDisplayTicker() {
+  if (displayTimer) {
+    clearInterval(displayTimer);
+    displayTimer = null;
   }
+}
+
+// 只接受当前标签页的广播，实现 popup 与 content script 状态同步。
+const messageListener = (message: any) => {
+  if (message?.type !== MESSAGE_TYPES.STATUS_CHANGED) return;
+  if (currentTabId !== null && message.tabId !== currentTabId) return;
+  applyPayload({ found: !!message.found, nextScanInSeconds: message.nextScanInSeconds ?? null });
+  loading.value = false;
 };
 
-// 检查状态函数
-const checkStatus = async (silent = false) => {
+// 与当前标签页的内容脚本通信，读取或触发扫描。
+// forceScan=true 时发送 TRIGGER_SCAN 强制扫描，否则发送 GET_STATUS 仅查询。
+const syncFromTab = async (silent = false, forceScan = false) => {
   try {
     const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
 
     if (!tab?.id) {
       status.value = false;
+      countdown.value = null;
       return;
     }
+    currentTabId = tab.id;
 
     if (!tab.url || tab.url.startsWith('chrome://') || tab.url.startsWith('chrome-extension://')) {
       status.value = false;
+      countdown.value = null;
+      if (!silent) ElMessage.warning('当前页面不支持监测');
       return;
     }
 
-    let retries = 3;
-    let success = false;
+    // 优先读取该标签页的持久化状态，切换标签页时可立即恢复展示。
+    try {
+      const persisted = await readTabStatus(tab.id);
+      if (persisted !== null) {
+        status.value = persisted;
+      }
+    } catch (e) {
+      // 忽略读取失败
+    }
 
-    while (retries > 0 && !success) {
+    const msgType = forceScan ? MESSAGE_TYPES.TRIGGER_SCAN : MESSAGE_TYPES.GET_STATUS;
+    let payload: StatusPayload | null = null;
+    let retries = 3;
+
+    while (retries > 0 && !payload) {
       try {
-        const response = await browser.tabs.sendMessage(tab.id, { type: 'TRIGGER_SCAN' });
-        if (response && typeof response.found === 'boolean') {
-          status.value = response.found;
-          success = true;
-          if (!silent) {
-            ElMessage.success('扫描完成');
-          }
-        }
+        payload = await browser.tabs.sendMessage(tab.id, { type: msgType });
         break;
-      } catch (e: any) {
+      } catch (e) {
         retries--;
         if (retries > 0) {
           await new Promise(resolve => setTimeout(resolve, 500));
@@ -101,73 +100,54 @@ const checkStatus = async (silent = false) => {
       }
     }
 
-    // 尝试注入 content script
-    if (!success) {
+    // 内容脚本未注入时尝试注入后重试。
+    if (!payload) {
       try {
         await browser.scripting?.executeScript?.({
           target: { tabId: tab.id },
-          files: ['content-scripts/content.js']
+          files: ['content-scripts/content.js'],
         });
         await new Promise(resolve => setTimeout(resolve, 300));
-        const response = await browser.tabs.sendMessage(tab.id, { type: 'TRIGGER_SCAN' });
-        if (response && typeof response.found === 'boolean') {
-          status.value = response.found;
-          success = true;
-          if (!silent) {
-            ElMessage.success('扫描完成');
-          }
-        }
+        payload = await browser.tabs.sendMessage(tab.id, { type: msgType });
       } catch (e) {
         // 注入失败
       }
     }
 
-    if (!success) {
+    if (payload) {
+      applyPayload(payload);
+      if (!silent && forceScan) ElMessage.success('扫描完成');
+    } else {
       status.value = false;
-      if (!silent) {
-        ElMessage.warning('无法连接到页面');
-      }
-    }
-
-    if (status.value) {
-      stopCountdown();
+      countdown.value = null;
+      if (!silent) ElMessage.warning('无法连接到页面');
     }
   } catch (e) {
     console.error('获取状态失败', e);
     status.value = false;
-    if (!silent) {
-      ElMessage.error('扫描失败');
-    }
+    countdown.value = null;
+    if (!silent) ElMessage.error('扫描失败');
   }
 };
 
-// 手动刷新
+// 手动刷新：强制触发一次扫描。
 const manualRefresh = async () => {
   if (loading.value) return;
-  stopCountdown();
   loading.value = true;
-  // 最少显示1秒loading
   const startTime = Date.now();
-  await checkStatus(false);
+  await syncFromTab(false, true);
   const elapsed = Date.now() - startTime;
   if (elapsed < 1000) {
     await new Promise(resolve => setTimeout(resolve, 1000 - elapsed));
   }
   loading.value = false;
-  if (!status.value) {
-    startCountdown();
-  }
 };
 
-// 监听标签页切换
+// 切换/更新标签页时重新同步。
 const handleTabChange = async () => {
-  stopCountdown();
   loading.value = true;
-  await checkStatus(true);
+  await syncFromTab(true, false);
   loading.value = false;
-  if (!status.value) {
-    startCountdown();
-  }
 };
 
 let tabUpdateListener: ((tabId: number, changeInfo: any) => void) | null = null;
@@ -176,7 +156,7 @@ onMounted(async () => {
   browser.runtime.onMessage.addListener(messageListener);
   browser.tabs.onActivated.addListener(handleTabChange);
 
-  tabUpdateListener = (tabId: number, changeInfo: any) => {
+  tabUpdateListener = (_tabId: number, changeInfo: any) => {
     if (changeInfo.status === 'complete') {
       handleTabChange();
     }
@@ -184,12 +164,10 @@ onMounted(async () => {
   browser.tabs.onUpdated.addListener(tabUpdateListener);
 
   loading.value = true;
-  await checkStatus(true);
+  await syncFromTab(true, false);
   loading.value = false;
 
-  if (!status.value) {
-    startCountdown();
-  }
+  startDisplayTicker();
 });
 
 onUnmounted(() => {
@@ -198,7 +176,7 @@ onUnmounted(() => {
   if (tabUpdateListener) {
     browser.tabs.onUpdated.removeListener(tabUpdateListener);
   }
-  stopCountdown();
+  stopDisplayTicker();
 });
 </script>
 
@@ -234,7 +212,7 @@ onUnmounted(() => {
         </div>
         <!-- 固定高度区域，防止布局跳动 -->
         <div class="countdown-wrapper">
-          <div v-if="!status && !loading" class="countdown">
+          <div v-if="!status && !loading && countdown !== null" class="countdown">
             <el-icon><Timer /></el-icon>
             <span class="countdown-text">下次扫描: {{ countdown }}秒</span>
           </div>
